@@ -2,13 +2,17 @@ package utils
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
@@ -63,17 +67,63 @@ func Setup_kruize_performance_profile() {
 
 }
 
+// ReadCSVFromUrl fetches a CSV file from a URL and returns its contents.
+// This function preserves the original URL encoding to avoid invalidating
+// S3 presigned URL signatures.
 func ReadCSVFromUrl(url string) ([][]string, error) {
-	resp, err := http.Get(url)
+	// Parse URL components manually to preserve encoding
+	scheme, host, rawPath, rawQuery, err := parseURLComponents(url)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to parse URL: %w", err)
 	}
 
+	// Extract hostname without port for the Host header
+	// S3 presigned URLs are signed with just the hostname (no port)
+	hostname := stripPort(host)
+
+	// Construct URL with RawPath to preserve encoding
+	// Path is set to the decoded version (for routing)
+	// RawPath is set to the original encoded version (for the actual request)
+	decodedPath, _ := neturl.PathUnescape(rawPath)
+
+	reqURL := &neturl.URL{
+		Scheme:   scheme,
+		Host:     host,
+		Path:     decodedPath, // Decoded path for internal routing
+		RawPath:  rawPath,     // Original encoded path for the wire
+		RawQuery: rawQuery,    // Query string as-is
+	}
+
+	req, err := http.NewRequest("GET", reqURL.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create request: %w", err)
+	}
+	// Override the URL to ensure RawPath is preserved
+	req.URL = reqURL
+	// Host header must be just the hostname without port
+	// S3 signatures are calculated without the port
+	req.Host = hostname
+
+	// Create HTTP client with proper TLS configuration
+	client := createHTTPClient()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("HTTP request failed: %w", err)
+	}
 	defer resp.Body.Close()
+
+	// Check for non-200 responses (S3 errors return XML)
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, string(body))
+	}
+
+	// Parse CSV
 	reader := csv.NewReader(resp.Body)
 	data, err := reader.ReadAll()
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to parse CSV: %w", err)
 	}
 
 	return data, nil
@@ -199,4 +249,73 @@ func getDate(d time.Time) time.Time {
 func isItFirstOfMonth(d time.Time) bool {
 	_, _, day := d.Date()
 	return day == 1
+}
+
+// parseURLComponents extracts scheme, host, raw path, and raw query from a URL string
+// without decoding any percent-encoded characters
+func parseURLComponents(rawURL string) (scheme, host, rawPath, rawQuery string, err error) {
+	// Find scheme
+	schemeEnd := strings.Index(rawURL, "://")
+	if schemeEnd == -1 {
+		return "", "", "", "", fmt.Errorf("invalid URL: missing scheme")
+	}
+	scheme = rawURL[:schemeEnd]
+	rest := rawURL[schemeEnd+3:]
+
+	// Find host (ends at first / or ? or end of string)
+	pathStart := strings.Index(rest, "/")
+	if pathStart == -1 {
+		host = rest
+		rawPath = "/"
+		rawQuery = ""
+		return scheme, host, rawPath, rawQuery, nil
+	}
+
+	host = rest[:pathStart]
+	pathAndQuery := rest[pathStart:]
+
+	// Split path and query
+	if qIdx := strings.Index(pathAndQuery, "?"); qIdx != -1 {
+		rawPath = pathAndQuery[:qIdx]
+		rawQuery = pathAndQuery[qIdx+1:]
+	} else {
+		rawPath = pathAndQuery
+		rawQuery = ""
+	}
+
+	return scheme, host, rawPath, rawQuery, nil
+}
+
+// stripPort removes the port from a host:port string
+func stripPort(hostport string) string {
+	// Handle IPv6 addresses like [::1]:8080
+	if strings.HasPrefix(hostport, "[") {
+		if idx := strings.LastIndex(hostport, "]:"); idx != -1 {
+			return hostport[:idx+1]
+		}
+		return hostport
+	}
+	// Handle regular host:port
+	if idx := strings.LastIndex(hostport, ":"); idx != -1 {
+		return hostport[:idx]
+	}
+	return hostport
+}
+
+// createHTTPClient creates an HTTP client with proper TLS configuration
+func createHTTPClient() *http.Client {
+	tlsConfig := &tls.Config{}
+
+	if certFile := os.Getenv("SSL_CERT_FILE"); certFile != "" {
+		caCert, err := os.ReadFile(certFile)
+		if err == nil {
+			caCertPool := x509.NewCertPool()
+			caCertPool.AppendCertsFromPEM(caCert)
+			tlsConfig.RootCAs = caCertPool
+		}
+	}
+
+	return &http.Client{
+		Transport: &http.Transport{TLSClientConfig: tlsConfig},
+	}
 }
